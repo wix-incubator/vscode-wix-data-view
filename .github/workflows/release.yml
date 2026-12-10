@@ -1,0 +1,108 @@
+name: Release VSIX
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build (for example v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
+      commit: ${{ steps.metadata.outputs.commit }}
+    steps:
+      - name: Validate tag format
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+      - name: Check release version and record source
+        id: metadata
+        run: |
+          node -e 'if (process.env.RELEASE_TAG !== `v${require("./package.json").version}`) throw new Error("Tag must match package.json version")'
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Use public npm downloads for historical lockfiles
+        # Preserve locked versions and integrity hashes; old tags use Wix's mirror.
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const file = 'yarn.lock';
+          fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replaceAll(
+            'https://npm.dev.wixpress.com/api/npm/npm-repos/',
+            'https://registry.npmjs.org/'
+          ));
+          NODE
+      - name: Install build tools and locked dependencies
+        run: |
+          npm install --global --force yarn@1.22.22 @vscode/vsce@4.1.1
+          yarn install --frozen-lockfile --non-interactive
+      - name: Validate extension
+        env:
+          # Let the project's ts-node hook handle TypeScript on newer Node 22.
+          NODE_OPTIONS: --no-experimental-strip-types
+        run: xvfb-run -a yarn test
+      - name: Package extension
+        # vsce invokes vscode:prepublish, which builds both production bundles.
+        run: |
+          vsce package --no-dependencies --out "vscode-wix-data-view-${RELEASE_TAG#v}.vsix"
+          sha256sum "vscode-wix-data-view-${RELEASE_TAG#v}.vsix" > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-vsix
+          path: |
+            *.vsix
+            SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-vsix
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          sha256sum --check SHA256SUMS
+          cat > release-notes.txt <<EOF
+          Wix Data View ${RELEASE_TAG#v}, built from source commit $SOURCE_COMMIT.
+
+          Install the attached VSIX, or use its version-specific download URL in the Studio Two extension registry. SHA256SUMS contains the package checksum.
+          EOF
+          if [[ "$RELEASE_TAG" == v0.1.0 ]]; then
+            echo >> release-notes.txt
+            echo 'Recovery build from the original v0.1.0 source. The original GCS artifact is unavailable; this package is not verified as byte-for-byte identical to it.' >> release-notes.txt
+          fi
+          gh release create "$RELEASE_TAG" *.vsix SHA256SUMS \
+            --verify-tag --title "Wix Data View $RELEASE_TAG" \
+            --notes-file release-notes.txt

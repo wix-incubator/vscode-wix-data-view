@@ -19,3 +19,6 @@ vsc-extension-quickstart.md
 .metals/**
 .claude/**
 .wix-data-view/**
+.github/**
+*.vsix
+SHA256SUMS
